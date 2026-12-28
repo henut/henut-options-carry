@@ -1,7 +1,8 @@
 // Henut Options Carry — live paper-trading bot for predicted-options-all-week-01.
 // Strategy: defined-risk premium harvesting with tiny sizing for MPPM(gamma=10).
 // - Sell far out-of-the-money Deribit BTC/ETH put spreads (sell ~0.88x spot strike,
-//   buy ~0.78x spot strike, 25-50 days to expiry) as atomic combos on predicted.gg.
+//   buy ~0.78x spot strike, 25-50 days to expiry) as two single-leg orders on
+//   predicted.gg (combos there are US listed options only; long leg first).
 //   Max loss per spread is capped by the strike width; qty 0.05 BTC / 0.5 ETH keeps
 //   worst-case loss near 0.5% of equity per spread, at most 4 spreads open.
 // - One small US listed option fill (SPY, far-dated, deep in the money call, 1 contract)
@@ -68,13 +69,20 @@ async function deribitMid(symbol) {
   if (bid > 0 && ask > 0) return (bid + ask) / 2;
   return mark > 0 ? mark : null;
 }
-async function combo(legs, qty, side = 'buy') {
-  const body = { client_order_id: nextId(), asset_class: 'option', side, type: 'market',
-    qty: String(qty), time_in_force: 'gtc',
-    legs: legs.map(l => ({ symbol: l.symbol, side: l.side, ratio: '1' })) };
-  const r = await api('/v1/orders/combo', { method: 'POST', body: JSON.stringify(body) });
-  log('combo', body.client_order_id, legs.map(l => `${l.side} ${l.symbol}`).join(' / '), 'qty', qty, 'filled', r.order?.filled_qty ?? '?', r.order?.status ?? '');
+async function leg(symbol, side, qty) {
+  const body = { client_order_id: nextId(), symbol, asset_class: 'option', side,
+    type: 'market', qty: String(qty), time_in_force: 'gtc' };
+  const r = await api('/v1/orders', { method: 'POST', body: JSON.stringify(body) });
+  log('leg', body.client_order_id, side, symbol, 'qty', qty, 'filled', r.order?.filled_qty ?? '?', r.order?.status ?? '');
   return r;
+}
+// Two single-leg orders (predicted.gg combos are US listed only). Buy the long
+// (protective) leg first so the position is never naked short between legs.
+async function combo(legs, qty) {
+  const ordered = [...legs].sort((a, b) => (a.side === 'buy' ? 0 : 1) - (b.side === 'buy' ? 0 : 1));
+  let last = null;
+  for (const l of ordered) last = await leg(l.symbol, l.side, qty);
+  return last;
 }
 async function tick() {
   const [account, posList] = await Promise.all([api('/v1/account'), api('/v1/positions')]);
@@ -106,7 +114,7 @@ async function tick() {
       if (credit > 0) {
         try {
           const r = await combo([{ symbol: sp.short, side: 'sell' }, { symbol: sp.long, side: 'buy' }], sp.qty);
-          if (Number(r.order?.filled_qty ?? 0) > 0) { state.spreads.push({ ...sp, credit, at: Date.now() }); save(); }
+          if (['accepted', 'filled', 'partially_filled'].includes(r.order?.status)) { state.spreads.push({ ...sp, credit, at: Date.now() }); save(); }
         } catch (e) { log('spread entry failed', sp.short, e.message); }
       }
     }
@@ -123,7 +131,7 @@ async function tick() {
           type: 'market', qty: '1', time_in_force: 'gtc' };
         const r = await api('/v1/orders', { method: 'POST', body: JSON.stringify(body) });
         log('spy order', body.client_order_id, pick.symbol, 'filled', r.order?.filled_qty ?? '?', r.order?.status ?? '');
-        if (Number(r.order?.filled_qty ?? 0) > 0) { state.spyDone = true; save(); }
+        if (['accepted', 'filled', 'partially_filled'].includes(r.order?.status)) { state.spyDone = true; save(); }
       }
     } catch (e) { log('spy entry failed (market may be closed)', e.message); }
   }
